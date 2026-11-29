@@ -18,16 +18,17 @@ import (
 
 // SOCKS5Config holds listen address, auth, tunnel dialers, and timeouts for [SOCKS5Server].
 type SOCKS5Config struct {
-	Addr       string
-	Username   string
-	Password   string
-	Resolver   *TunnelDNSResolver
-	TunNet     *netstack.Net
-	DialTCP    func(ctx context.Context, network, address string) (net.Conn, error)
-	TCPOnly    bool
-	TCPTimeout time.Duration // 0 = no deadline on TCP CONNECT relay
-	UDPTimeout time.Duration // 0 = no deadline on remote UDP reads
-	Logger     *log.Logger
+	Addr        string
+	Username    string
+	Password    string
+	Resolver    *TunnelDNSResolver
+	InternalDNS *InternalDNS
+	TunNet      *netstack.Net
+	DialTCP     func(ctx context.Context, network, address string) (net.Conn, error)
+	TCPOnly     bool
+	TCPTimeout  time.Duration // 0 = no deadline on TCP CONNECT relay
+	UDPTimeout  time.Duration // 0 = no deadline on remote UDP reads
+	Logger      *log.Logger
 }
 
 // SOCKS5Server wraps txthinking/socks5; DialTCP/DialUDP are package globals (last NewSOCKS5Server wins).
@@ -230,6 +231,13 @@ func (s *SOCKS5Server) dialTCP(network, _, raddr string) (net.Conn, error) {
 	if s.cfg.DialTCP != nil {
 		return s.cfg.DialTCP(context.Background(), network, raddr)
 	}
+	if s.cfg.InternalDNS != nil {
+		resolved, err := s.cfg.InternalDNS.ResolveAddress(context.Background(), raddr)
+		if err != nil {
+			return nil, err
+		}
+		raddr = resolved
+	}
 	// Default (tunnel DNS): one netstack lookup + dial, same as the old things-go WithDial path.
 	if s.cfg.Resolver.TunNet != nil {
 		return s.cfg.TunNet.DialContext(context.Background(), network, raddr)
@@ -257,6 +265,13 @@ func (s *SOCKS5Server) dialTCP(network, _, raddr string) (net.Conn, error) {
 }
 
 func (s *SOCKS5Server) dialUDP(network, laddr, raddr string) (net.Conn, error) {
+	if s.cfg.InternalDNS != nil {
+		resolved, err := s.cfg.InternalDNS.ResolveAddress(context.Background(), raddr)
+		if err != nil {
+			return nil, err
+		}
+		raddr = resolved
+	}
 	if s.cfg.Resolver.TunNet != nil {
 		c, err := s.cfg.TunNet.DialContext(context.Background(), network, raddr)
 		if err != nil {
