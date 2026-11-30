@@ -6,10 +6,12 @@ import (
 	"crypto/elliptic"
 	"crypto/rand"
 	"crypto/tls"
+	"encoding/binary"
 	"io"
 	"net"
 	"net/http"
 	"net/netip"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -61,7 +63,7 @@ func TestTunnelForwardsFirstPacketAfterIdleDisconnect(t *testing.T) {
 		stopped:     ctx.Done(),
 	}
 	testServer := serveTestMASQUE(t, ctx)
-	runTestTunnel(t, ctx, cancel, device, testServer)
+	runTestTunnel(t, ctx, cancel, device, testServer, 1280)
 
 	peer := waitFor(t, ctx, testServer.sessions, "initial MASQUE session")
 	waitFor(t, ctx, device.readStarted, "device reader")
@@ -180,14 +182,14 @@ func serveTestMASQUE(t *testing.T, ctx context.Context) masqTestServer {
 	return masqTestServer{endpoint: listener.LocalAddr().(*net.UDPAddr), clientTLS: clientTLS, sessions: sessions, datagrams: datagrams}
 }
 
-func runTestTunnel(t *testing.T, ctx context.Context, cancel context.CancelFunc, device TunnelDevice, server masqTestServer) {
+func runTestTunnel(t *testing.T, ctx context.Context, cancel context.CancelFunc, device TunnelDevice, server masqTestServer, mtu int) {
 	t.Helper()
 	supervisorDone := make(chan struct{})
 	go func() {
 		defer close(supervisorDone)
 		MaintainTunnel(ctx, MaintainTunnelConfig{
 			TLSConfig: server.clientTLS, Endpoint: server.endpoint, Device: device,
-			MTU: 1280, ReconnectDelay: 10 * time.Millisecond,
+			MTU: mtu, ReconnectDelay: 10 * time.Millisecond, InitialPacketSize: 1200,
 			KeepalivePeriod: 500 * time.Millisecond, AlwaysReconnect: true,
 		})
 	}()
@@ -211,7 +213,7 @@ func TestTunnelCarriesNetstackTrafficAfterQUICIdleTimeout(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = tunDev.Close() })
 	server := serveTestMASQUE(t, ctx)
-	runTestTunnel(t, ctx, cancel, NewNetstackAdapter(tunDev), server)
+	runTestTunnel(t, ctx, cancel, NewNetstackAdapter(tunDev), server, 1280)
 	peer := waitFor(t, ctx, server.sessions, "initial MASQUE session")
 	udp, err := stack.DialUDPAddrPort(netip.AddrPort{}, netip.MustParseAddrPort("192.0.2.2:53"))
 	if err != nil {
@@ -267,5 +269,89 @@ func verifyUDPExchange(t *testing.T, ctx context.Context, peer *connectip.Conn, 
 	n, err := udp.Read(buf)
 	if err != nil || string(buf[:n]) != payload {
 		t.Fatalf("round-trip UDP payload = %q, error = %v", buf[:n], err)
+	}
+}
+
+// A receive-side write holds a device lock while emitting outbound packets.
+// This models the synchronous WriteNotify in the user-space network stack.
+type feedbackTestDevice struct {
+	mu       sync.Mutex
+	outgoing chan []byte
+	feedback chan []byte
+	stopped  <-chan struct{}
+}
+
+func (d *feedbackTestDevice) ReadPacket(buf []byte) (int, error) {
+	select {
+	case packet := <-d.outgoing:
+		return copy(buf, packet), nil
+	case <-d.stopped:
+		return 0, io.EOF
+	}
+}
+
+func (d *feedbackTestDevice) WritePacket(packet []byte) error {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+
+	if packet[9] == 1 {
+		select {
+		case d.feedback <- append([]byte(nil), packet...):
+			return nil
+		case <-d.stopped:
+			return io.EOF
+		}
+	}
+
+	// First force CONNECT-IP to return an ICMP fragmentation-needed
+	// packet, then exceed the reader's one queued and one in-flight slot.
+	for _, size := range []int{1500, 21, 22, 23, 24} {
+		p := make([]byte, size)
+		copy(p, []byte{0x45, 0, 0, 0, 0, 0, 0x40, 0, 64, 17, 0, 0, 192, 0, 2, 1, 192, 0, 2, 2})
+		binary.BigEndian.PutUint16(p[2:4], uint16(size))
+		select {
+		case d.outgoing <- p:
+		case <-d.stopped:
+			return io.EOF
+		}
+	}
+	return nil
+}
+
+func TestTunnelDrainsOutgoingWhileICMPInjectionWaits(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 7*time.Second)
+	defer cancel()
+	device := &feedbackTestDevice{
+		outgoing: make(chan []byte),
+		feedback: make(chan []byte, 1),
+		stopped:  ctx.Done(),
+	}
+	server := serveTestMASQUE(t, ctx)
+	runTestTunnel(t, ctx, cancel, device, server, 1500)
+	peer := waitFor(t, ctx, server.sessions, "initial MASQUE session")
+
+	inbound := []byte{0x45, 0, 0, 21, 0, 0, 0, 0, 64, 17, 0, 0, 192, 0, 2, 2, 192, 0, 2, 1, 0}
+	if _, err := peer.WritePacket(inbound); err != nil {
+		t.Fatal(err)
+	}
+	outgoing := make(chan []byte, 4)
+	go func() {
+		for range 4 {
+			packet, err := peer.ReadPacketZeroCopy(true)
+			if err != nil {
+				return
+			}
+			outgoing <- append([]byte(nil), packet...)
+		}
+	}()
+	for size := 21; size <= 24; size++ {
+		packet := waitFor(t, ctx, outgoing, "outbound traffic while ICMP injection waits")
+		if len(packet) != size {
+			t.Fatalf("outbound packet length = %d, want %d", len(packet), size)
+		}
+	}
+	feedback := waitFor(t, ctx, device.feedback, "ICMP fragmentation needed")
+	if len(feedback) < 28 || feedback[20] != 3 || feedback[21] != 4 {
+		t.Fatalf("expected ICMP fragmentation needed, got %x", feedback)
 	}
 }
