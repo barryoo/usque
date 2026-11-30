@@ -205,11 +205,10 @@ func sleepCtx(ctx context.Context, d time.Duration) error {
 	}
 }
 
-// MaintainTunnel continuously connects to the MASQUE server, then starts two
-// forwarding goroutines: one forwarding from the device to the IP connection (and handling
-// any ICMP reply), and the other forwarding from the IP connection to the device.
-// If an error occurs in either loop, the connection is closed and both pumps stop
-// before reconnecting. One device reader spans all connections.
+// MaintainTunnel continuously connects to the MASQUE server and forwards packets
+// in both directions. ICMP feedback is delivered separately so sending to the
+// tunnel never depends on writing into the device. The forwarding goroutines
+// stop before reconnecting. One device reader spans all connections.
 //
 // Parameters:
 //   - ctx: context.Context - The context for the connection.
@@ -226,7 +225,10 @@ func MaintainTunnel(ctx context.Context, cfg MaintainTunnelConfig) {
 	}
 
 	packetBufferPool := NewNetBuffer(cfg.MTU + datagramContextIDHeadroom)
-	outgoing := readDevicePackets(ctx, cfg.Device, packetBufferPool)
+	// Teardown must be able to drain device output even after ctx is cancelled.
+	readerCtx, stopReader := context.WithCancel(context.Background())
+	defer stopReader()
+	outgoing := readDevicePackets(readerCtx, cfg.Device, packetBufferPool)
 
 	for {
 		if ctx.Err() != nil {
@@ -302,15 +304,19 @@ func MaintainTunnel(ctx context.Context, cfg MaintainTunnelConfig) {
 		}
 
 		pumpCtx, cancelPumps := context.WithCancel(ctx)
-		pumpResults := make(chan error, 2)
+		feedback := make(chan []byte, 1)
+		pumpResults := make(chan error, 3)
 		go func() {
-			pumpResults <- forwardToTunnel(pumpCtx, cfg.Device, ipConn, outgoing, packetBufferPool)
+			pumpResults <- forwardToTunnel(pumpCtx, ipConn, outgoing, packetBufferPool, feedback)
 		}()
 		go func() {
 			pumpResults <- forwardToDevice(pumpCtx, cfg.Device, ipConn, cfg.UseHTTP2)
 		}()
+		go func() {
+			pumpResults <- injectICMPFeedback(pumpCtx, cfg.Device, feedback)
+		}()
 
-		pendingPumps := 2
+		pendingPumps := cap(pumpResults)
 		select {
 		case err = <-pumpResults:
 			pendingPumps--
@@ -378,7 +384,7 @@ func readDevicePackets(ctx context.Context, device TunnelDevice, pool *NetBuffer
 	return packets
 }
 
-func forwardToTunnel(ctx context.Context, device TunnelDevice, conn *connectip.Conn, outgoing <-chan devicePacket, pool *NetBuffer) error {
+func forwardToTunnel(ctx context.Context, conn *connectip.Conn, outgoing <-chan devicePacket, pool *NetBuffer, feedback chan<- []byte) error {
 	for {
 		var packet devicePacket
 		select {
@@ -406,7 +412,27 @@ func forwardToTunnel(ctx context.Context, device TunnelDevice, conn *connectip.C
 			continue
 		}
 		if len(icmp) > 0 {
-			if err := device.WritePacket(icmp); err != nil {
+			// A device write can synchronously produce outbound packets.
+			// Keep draining them even when the feedback writer is busy.
+			select {
+			case feedback <- icmp:
+			default:
+				// Best-effort feedback must not block the transmit path.
+			}
+		}
+	}
+}
+
+func injectICMPFeedback(ctx context.Context, device TunnelDevice, feedback <-chan []byte) error {
+	for {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case packet := <-feedback:
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			if err := device.WritePacket(packet); err != nil {
 				log.Printf("Error writing ICMP to TUN device: %v, continuing...", err)
 			}
 		}
