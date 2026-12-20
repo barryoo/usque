@@ -5,6 +5,7 @@ import (
 	"crypto/tls"
 	"errors"
 	"fmt"
+	"io"
 	"log"
 	"net"
 	"sync"
@@ -430,12 +431,12 @@ func injectICMPFeedback(ctx context.Context, device TunnelDevice, feedback <-cha
 
 func forwardToDevice(ctx context.Context, device TunnelDevice, conn *connectip.Conn, useHTTP2 bool) error {
 	for ctx.Err() == nil {
-		packet, err := conn.ReadPacketZeroCopy(true)
+		packet, err := conn.ReadPacketZeroCopy()
 		if ctx.Err() != nil {
 			break
 		}
 		if err != nil {
-			if useHTTP2 || errors.Is(err, net.ErrClosed) {
+			if useHTTP2 || errors.Is(err, net.ErrClosed) || errors.Is(err, io.EOF) || errors.As(err, new(*connectip.CloseError)) {
 				return fmt.Errorf("connection closed while reading from IP connection: %w", err)
 			}
 			log.Printf("Error reading from IP connection: %v, continuing...", err)

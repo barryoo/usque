@@ -75,10 +75,11 @@ func TestTunnelForwardsFirstPacketAfterIdleDisconnect(t *testing.T) {
 		// No traffic was sent during teardown. The previous session must
 		// not consume the first packet intended for this new connection.
 		packet := []byte{0x45, 0, 0, 21, 0, 0, 0, 0, 64, 17, 0, 0, 192, 0, 2, 1, 192, 0, 2, 2, sequence}
+		setTestIPv4Checksum(packet)
 		device.outgoing <- packet
 		received := make(chan []byte, 1)
 		go func(peer *connectip.Conn) {
-			read, _ := peer.ReadPacketZeroCopy(true)
+			read, _ := peer.ReadPacketZeroCopy()
 			received <- read
 		}(peer)
 		out := waitFor(t, ctx, received, "first packet after reconnect")
@@ -170,6 +171,7 @@ func serveTestMASQUE(t *testing.T, ctx context.Context) masqTestServer {
 				t.Errorf("accept local MASQUE session: %v", err)
 				return
 			}
+			peer.SetAllowAnyRoute(true)
 			select {
 			case sessions <- peer:
 			case <-ctx.Done():
@@ -225,7 +227,7 @@ func TestTunnelCarriesNetstackTrafficAfterQUICIdleTimeout(t *testing.T) {
 	server.datagrams.drop.Store(true)
 	peerClosed := make(chan error, 1)
 	go func() {
-		_, err := peer.ReadPacketZeroCopy(true)
+		_, err := peer.ReadPacketZeroCopy()
 		peerClosed <- err
 	}()
 	if err := waitFor(t, ctx, peerClosed, "idle timeout on the interrupted QUIC path"); err == nil {
@@ -243,7 +245,7 @@ func verifyUDPExchange(t *testing.T, ctx context.Context, peer *connectip.Conn, 
 	}
 	received := make(chan []byte, 1)
 	go func() {
-		packet, _ := peer.ReadPacketZeroCopy(true)
+		packet, _ := peer.ReadPacketZeroCopy()
 		received <- packet
 	}()
 	packet := waitFor(t, ctx, received, payload)
@@ -309,6 +311,7 @@ func (d *feedbackTestDevice) WritePacket(packet []byte) error {
 		p := make([]byte, size)
 		copy(p, []byte{0x45, 0, 0, 0, 0, 0, 0x40, 0, 64, 17, 0, 0, 192, 0, 2, 1, 192, 0, 2, 2})
 		binary.BigEndian.PutUint16(p[2:4], uint16(size))
+		setTestIPv4Checksum(p)
 		select {
 		case d.outgoing <- p:
 		case <-d.stopped:
@@ -331,13 +334,14 @@ func TestTunnelDrainsOutgoingWhileICMPInjectionWaits(t *testing.T) {
 	peer := waitFor(t, ctx, server.sessions, "initial MASQUE session")
 
 	inbound := []byte{0x45, 0, 0, 21, 0, 0, 0, 0, 64, 17, 0, 0, 192, 0, 2, 2, 192, 0, 2, 1, 0}
+	setTestIPv4Checksum(inbound)
 	if _, err := peer.WritePacket(inbound); err != nil {
 		t.Fatal(err)
 	}
 	outgoing := make(chan []byte, 4)
 	go func() {
 		for range 4 {
-			packet, err := peer.ReadPacketZeroCopy(true)
+			packet, err := peer.ReadPacketZeroCopy()
 			if err != nil {
 				return
 			}
@@ -354,4 +358,15 @@ func TestTunnelDrainsOutgoingWhileICMPInjectionWaits(t *testing.T) {
 	if len(feedback) < 28 || feedback[20] != 3 || feedback[21] != 4 {
 		t.Fatalf("expected ICMP fragmentation needed, got %x", feedback)
 	}
+}
+
+func setTestIPv4Checksum(packet []byte) {
+	var sum uint32
+	for i := 0; i < 20; i += 2 {
+		sum += uint32(binary.BigEndian.Uint16(packet[i : i+2]))
+	}
+	for sum > 0xffff {
+		sum = (sum & 0xffff) + (sum >> 16)
+	}
+	binary.BigEndian.PutUint16(packet[10:12], ^uint16(sum))
 }
