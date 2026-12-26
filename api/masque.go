@@ -114,6 +114,10 @@ func PrepareTlsConfig(privKey *ecdsa.PrivateKey, peerPubKey *ecdsa.PublicKey, ce
 //   - *http.Response: The response from the Connect-IP handshake.
 //   - error: An error if the connection setup fails.
 func ConnectTunnel(ctx context.Context, tlsConfig *tls.Config, quicConfig *quic.Config, connectUri string, endpoint net.Addr, useHTTP2 bool) (func(), *connectip.Conn, *http.Response, error) {
+	return connectTunnel(ctx, tlsConfig, quicConfig, connectUri, endpoint, useHTTP2, nil)
+}
+
+func connectTunnel(ctx context.Context, tlsConfig *tls.Config, quicConfig *quic.Config, connectUri string, endpoint net.Addr, useHTTP2 bool, paths *tunnelPaths) (func(), *connectip.Conn, *http.Response, error) {
 	template := uritemplate.MustNew(connectUri)
 	additionalHeaders := http.Header{
 		"User-Agent": []string{""},
@@ -154,7 +158,7 @@ func ConnectTunnel(ctx context.Context, tlsConfig *tls.Config, quicConfig *quic.
 
 	var lastErr error
 	for attempt := 0; attempt < 2; attempt++ {
-		cleanup, ipConn, rsp, err := connectTunnelHTTP3(ctx, tlsConfig, quicConfig, template, additionalHeaders, quicEndpoint)
+		cleanup, ipConn, rsp, err := connectTunnelHTTP3(ctx, tlsConfig, quicConfig, template, additionalHeaders, quicEndpoint, paths)
 		if err == nil {
 			return cleanup, ipConn, rsp, nil
 		}
@@ -169,7 +173,7 @@ func ConnectTunnel(ctx context.Context, tlsConfig *tls.Config, quicConfig *quic.
 	return nil, nil, nil, fmt.Errorf("failed to dial connect-ip: %w", lastErr)
 }
 
-func connectTunnelHTTP3(ctx context.Context, tlsConfig *tls.Config, quicConfig *quic.Config, template *uritemplate.Template, additionalHeaders http.Header, endpoint *net.UDPAddr) (func(), *connectip.Conn, *http.Response, error) {
+func connectTunnelHTTP3(ctx context.Context, tlsConfig *tls.Config, quicConfig *quic.Config, template *uritemplate.Template, additionalHeaders http.Header, endpoint *net.UDPAddr, paths *tunnelPaths) (func(), *connectip.Conn, *http.Response, error) {
 	var udpConn *net.UDPConn
 	var err error
 	if endpoint.IP.To4() == nil {
@@ -241,9 +245,15 @@ func connectTunnelHTTP3(ctx context.Context, tlsConfig *tls.Config, quicConfig *
 	// so the peer-side route check would drop every outgoing packet.
 	ipConn.SetAllowAnyRoute(true)
 
+	if paths != nil {
+		paths.conn, paths.original = conn, qtr
+	}
 	cleanup := func() {
 		_ = tr.Close()
 		_ = conn.CloseWithError(0, "tunnel closed")
+		if paths != nil {
+			paths.closeAlternate()
+		}
 		_ = qtr.Close()
 		_ = udpConn.Close()
 	}

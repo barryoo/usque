@@ -8,6 +8,7 @@ import (
 	"io"
 	"log"
 	"net"
+	"net/netip"
 	"sync"
 	"time"
 
@@ -156,6 +157,9 @@ const datagramContextIDHeadroom = 1
 
 // MaintainTunnelConfig contains runtime settings for tunnel maintenance.
 type MaintainTunnelConfig struct {
+	RouteSource       func(*net.UDPAddr) netip.Addr
+	RouteEvents       <-chan struct{}
+	ResetDNS          func()
 	TLSConfig         *tls.Config
 	KeepalivePeriod   time.Duration
 	InitialPacketSize uint16
@@ -256,13 +260,20 @@ func MaintainTunnel(ctx context.Context, cfg MaintainTunnelConfig) {
 		}
 
 		log.Printf("Establishing MASQUE connection to %s", cfg.Endpoint)
-		closeConn, ipConn, rsp, err := ConnectTunnel(
+		var paths tunnelPaths
+		var source netip.Addr
+		endpoint, _ := cfg.Endpoint.(*net.UDPAddr)
+		monitor := endpoint != nil && cfg.RouteSource != nil && cfg.RouteEvents != nil
+		if monitor {
+			source = cfg.RouteSource(endpoint)
+		}
+		closeConn, ipConn, rsp, err := connectTunnel(
 			ctx,
 			cfg.TLSConfig,
 			internal.DefaultQuicConfig(cfg.KeepalivePeriod, cfg.InitialPacketSize),
 			internal.ConnectURI,
 			cfg.Endpoint,
-			cfg.UseHTTP2,
+			cfg.UseHTTP2, &paths,
 		)
 		if err != nil {
 			log.Printf("Failed to connect tunnel: %v", err)
@@ -289,6 +300,9 @@ func MaintainTunnel(ctx context.Context, cfg MaintainTunnelConfig) {
 			continue
 		}
 
+		if cfg.ResetDNS != nil {
+			cfg.ResetDNS()
+		}
 		log.Println("Connected to MASQUE server")
 
 		if cfg.OnConnect != "" {
@@ -305,18 +319,62 @@ func MaintainTunnel(ctx context.Context, cfg MaintainTunnelConfig) {
 			pumpResults <- forwardToTunnel(pumpCtx, ipConn, outgoing, packetBufferPool, feedback)
 		}()
 		go func() {
-			pumpResults <- forwardToDevice(pumpCtx, cfg.Device, ipConn, cfg.UseHTTP2)
+			pumpResults <- forwardToDevice(pumpCtx, cfg.Device, ipConn, cfg.UseHTTP2, &paths)
 		}()
 		go func() {
 			pumpResults <- injectICMPFeedback(pumpCtx, cfg.Device, feedback)
 		}()
 
+		var events <-chan struct{}
+		if monitor {
+			events = cfg.RouteEvents
+		}
+		var settle *time.Timer
+		var settled <-chan time.Time
 		pendingPumps := cap(pumpResults)
-		select {
-		case err = <-pumpResults:
-			pendingPumps--
-		case <-ctx.Done():
-			err = ctx.Err()
+		routeFailed := false
+	connected:
+		for {
+			select {
+			case err = <-pumpResults:
+				pendingPumps--
+				break connected
+			case <-ctx.Done():
+				err = ctx.Err()
+				break connected
+			case _, open := <-events:
+				if !open {
+					events = nil
+					cfg.RouteEvents = nil
+					continue
+				}
+				// Coalesce the link, address and route notifications of one handoff.
+				if settle == nil {
+					settle = time.NewTimer(500 * time.Millisecond)
+				} else {
+					settle.Reset(500 * time.Millisecond)
+				}
+				settled = settle.C
+			case <-settled:
+				settled = nil
+				next := cfg.RouteSource(endpoint)
+				if !next.IsValid() || next == source {
+					continue
+				}
+				if source.IsValid() {
+					log.Print("MASQUE route changed, probing new QUIC path")
+					if err = paths.migrate(ctx); err != nil {
+						err = fmt.Errorf("QUIC migration failed: %w", err)
+						routeFailed = true
+						break connected
+					}
+					log.Print("MASQUE migrated to validated QUIC path")
+				}
+				source = next
+			}
+		}
+		if settle != nil {
+			settle.Stop()
 		}
 		log.Printf("Tunnel connection lost: %v. Reconnecting...", err)
 
@@ -341,6 +399,9 @@ func MaintainTunnel(ctx context.Context, cfg MaintainTunnelConfig) {
 			case packet := <-outgoing:
 				packetBufferPool.Put(packet.buf)
 			}
+		}
+		if routeFailed {
+			continue
 		}
 		if sleepErr := sleepCtx(ctx, cfg.ReconnectDelay); sleepErr != nil {
 			return
@@ -429,7 +490,7 @@ func injectICMPFeedback(ctx context.Context, device TunnelDevice, feedback <-cha
 	}
 }
 
-func forwardToDevice(ctx context.Context, device TunnelDevice, conn *connectip.Conn, useHTTP2 bool) error {
+func forwardToDevice(ctx context.Context, device TunnelDevice, conn *connectip.Conn, useHTTP2 bool, paths *tunnelPaths) error {
 	for ctx.Err() == nil {
 		packet, err := conn.ReadPacketZeroCopy()
 		if ctx.Err() != nil {
@@ -441,6 +502,9 @@ func forwardToDevice(ctx context.Context, device TunnelDevice, conn *connectip.C
 			}
 			log.Printf("Error reading from IP connection: %v, continuing...", err)
 			continue
+		}
+		if !paths.received.Load() {
+			paths.received.Store(true)
 		}
 		if err := device.WritePacket(packet); err != nil {
 			return fmt.Errorf("failed to write to TUN device: %w", err)

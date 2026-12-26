@@ -13,6 +13,7 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"golang.org/x/net/dns/dnsmessage"
@@ -28,6 +29,7 @@ type internalDNSConfig struct {
 
 // InternalDNS resolves SOCKS destinations through a configured DNS server in the tunnel.
 type InternalDNS struct {
+	client  atomic.Pointer[http.Client]
 	config  internalDNSConfig
 	timeout time.Duration
 	lookup  func(context.Context, string) (netip.Addr, error)
@@ -84,6 +86,7 @@ func NewInternalDNS(path, server string, tunnel *netstack.Net, timeout time.Dura
 				return http.ErrUseLastResponse
 			},
 		}
+		r.client.Store(client)
 		var types []dnsmessage.Type
 		if ipv4 {
 			types = append(types, dnsmessage.TypeA)
@@ -92,7 +95,7 @@ func NewInternalDNS(path, server string, tunnel *netstack.Net, timeout time.Dura
 			types = append(types, dnsmessage.TypeAAAA)
 		}
 		r.lookup = func(ctx context.Context, host string) (netip.Addr, error) {
-			return lookupDoH(ctx, client, endpoint.String(), host, types)
+			return lookupDoH(ctx, r.client.Load(), endpoint.String(), host, types)
 		}
 		return r, nil
 	}
@@ -264,4 +267,18 @@ func queryDoH(ctx context.Context, client *http.Client, endpoint string, questio
 		return answer, fmt.Errorf("DNS status %s", answer.RCode)
 	}
 	return answer, nil
+}
+
+// ResetConnections isolates new lookups from outstanding requests on a lost tunnel.
+func (r *InternalDNS) ResetConnections() {
+	if r == nil {
+		return
+	}
+	old := r.client.Load()
+	if old == nil {
+		return
+	}
+	transport := old.Transport.(*http.Transport)
+	r.client.Store(&http.Client{Transport: transport.Clone(), CheckRedirect: old.CheckRedirect})
+	old.CloseIdleConnections()
 }

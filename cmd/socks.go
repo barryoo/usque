@@ -258,7 +258,8 @@ var socksCmd = &cobra.Command{
 			}
 		}
 
-		go api.MaintainTunnel(context.Background(), api.MaintainTunnelConfig{
+		tunnelConfig := api.MaintainTunnelConfig{
+			ResetDNS:          internalDNS.ResetConnections,
 			TLSConfig:         tlsConfig,
 			KeepalivePeriod:   keepalivePeriod,
 			InitialPacketSize: initialPacketSize,
@@ -271,7 +272,21 @@ var socksCmd = &cobra.Command{
 			OnConnect:         onConnect,
 			OnDisconnect:      onDisconnect,
 			HookEnv:           hookEnv,
-		})
+		}
+		if monitor, _ := cmd.Flags().GetBool("monitor-route"); monitor {
+			if useHTTP2 {
+				log.Fatal("--monitor-route requires HTTP/3")
+			}
+			ctx, stop := context.WithCancel(context.Background())
+			defer stop()
+			tunnelConfig.RouteEvents, err = api.RouteEvents(ctx)
+			if err != nil {
+				log.Fatalf("Cannot subscribe to route events: %v", err)
+			}
+			tunnelConfig.RouteSource = api.RouteSource
+			log.Print("MASQUE route monitor listening for macOS routing events")
+		}
+		go api.MaintainTunnel(context.Background(), tunnelConfig)
 
 		resolver := &internal.TunnelDNSResolver{
 			DNSAddrs:      dnsAddrs,
@@ -326,6 +341,7 @@ func init() {
 	socksCmd.Flags().Bool("http2", false, "Use HTTP/2 over TCP+TLS instead of HTTP/3 over QUIC."+config.EndpointHelpSuffixH2)
 	socksCmd.Flags().Bool("insecure", false, "Disable endpoint certificate pinning and trust any certificate")
 	socksCmd.Flags().BoolP("local-dns", "l", false, "Do not send proxy DNS through the tunnel; use -d over the host instead. Add --system-dns to use the OS resolver instead of -d")
+	socksCmd.Flags().Bool("monitor-route", false, "Migrate HTTP/3 on macOS route changes")
 	socksCmd.Flags().String("dns-server", "", "SOCKS DNS server in the tunnel (IP, hostname, or HTTPS URL); applies only to configured domains when --internal-dns-config is set")
 	socksCmd.Flags().String("internal-dns-config", "", "Path to scoped SOCKS DNS configuration")
 	socksCmd.Flags().Bool("system-dns", false, "With -l, resolve names via the OS (e.g. /etc/resolv.conf) instead of -d")

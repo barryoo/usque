@@ -125,3 +125,16 @@ func TestUDPConfiguredDNS(t *testing.T) {
 		t.Fatal("expected configured DNS failure")
 	}
 }
+
+func TestResetDoHConnections(t *testing.T) {
+	dns, err := NewInternalDNS("", "https://resolver.example/dns-query", nil, 0, true, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	old := dns.client.Load()
+	dns.ResetConnections()
+	next := dns.client.Load()
+	if old.Transport == next.Transport || next.Transport.(*http.Transport).DialContext == nil || next.CheckRedirect == nil {
+		t.Fatal("expected a fresh transport with tunnel routing and redirect policy")
+	}
+}
